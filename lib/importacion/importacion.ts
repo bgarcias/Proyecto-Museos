@@ -1,9 +1,10 @@
 import ExcelJS from "exceljs";
 import { MAXIMO_CODIGO_ANTERIOR, MENSAJE_CODIGO_ANTERIOR_LARGO, claveCodigoAnterior } from "../codigos";
-import { ESTADOS_CONSERVACION, ETIQUETAS_ESTADO_CONSERVACION, ETIQUETA_CATEGORIA, ETIQUETA_ESTADO_CONSERVACION, ETIQUETA_UBICACION_FISICA, ETIQUETA_CODIGO_ANTERIOR } from "../constantes";
+import { ESTADOS_CONSERVACION, ETIQUETAS_ESTADO_CONSERVACION, ETIQUETA_CATEGORIA, ETIQUETA_ESTADO_CONSERVACION, ETIQUETA_UBICACION_FISICA, ETIQUETA_CODIGO_ANTERIOR, motivoPiezaDuplicada, referenciaFilaArchivo } from "../constantes";
 import { MAXIMO_FILAS, MAXIMO_MEGABYTES_ARCHIVO } from "./limitesImportacion";
 import { ANIO_MINIMO, anioEnRango, validarAnio } from "../validaciones";
 import type { Categoria, EstadoConservacion } from "../tipos";
+import { crearIndiceDuplicados, type PiezaComparable } from "./duplicados";
 
 /*
  * Lectura, escritura y validación del Excel de importación de piezas.
@@ -59,7 +60,18 @@ export type ErrorFila = { fila: number; motivo: string };
 export type VistaPreviaImportacion = {
   validas: FilaImportacion[];
   errores: ErrorFila[];
+  /** Cuántas de las filas con error lo son por ser piezas duplicadas. */
+  duplicadas: number;
 };
+
+/** Lo que ya hay registrado en el museo de destino y sirve para detectar repetidas. */
+export type PiezasDelMuseo = {
+  codigosAnteriores: Set<string>;
+  piezas: PiezaComparable[];
+};
+
+/** Resultado de revalidar en el servidor: las filas que se pueden insertar y cuántas se omitieron por duplicadas. */
+export type FilasConfirmadas = { nuevas: FilaImportacion[]; omitidas: number };
 
 function normalizar(valor: string): string {
   return valor.replace(/\s+/g, " ").trim().toLowerCase();
@@ -168,10 +180,13 @@ export async function leerArchivoPiezas(contenido: ArrayBuffer): Promise<Lectura
 export function validarFilasPiezas(
   filas: FilaCruda[],
   categorias: Categoria[],
-  codigosAnterioresDelMuseo: Set<string>,
+  delMuseo: PiezasDelMuseo,
 ): VistaPreviaImportacion {
   const validas: FilaImportacion[] = [];
   const errores: ErrorFila[] = [];
+  let duplicadas = 0;
+  const codigosAnterioresDelMuseo = delMuseo.codigosAnteriores;
+  const indice = crearIndiceDuplicados(delMuseo.piezas);
   const codigosVistos = new Map<string, number>(); // código anterior normalizado -> fila donde apareció primero
 
   for (const f of filas) {
@@ -206,10 +221,22 @@ export function validarFilasPiezas(
       }
     }
 
+    // Sin código anterior, la identidad de la pieza es su nombre (y, si es casi igual, categoría, año y material)
+    let esDuplicada = false;
+    if (!f.codigoAnterior && f.nombre && categoria) {
+      const coincide = indice.buscar({ nombre: f.nombre, categoriaId: categoria.id, anio, material: f.material });
+      if (coincide !== null) {
+        motivos.push(motivoPiezaDuplicada(coincide));
+        esDuplicada = true;
+      }
+    }
+
     if (motivos.length > 0 || !categoria || !estado) {
+      if (esDuplicada) duplicadas++;
       errores.push({ fila: f.fila, motivo: motivos.join(". ") });
       continue;
     }
+    indice.agregar({ referencia: referenciaFilaArchivo(f.fila), nombre: f.nombre, categoriaId: categoria.id, anio, material: f.material });
     validas.push({
       fila: f.fila,
       nombre: f.nombre,
@@ -223,33 +250,48 @@ export function validarFilasPiezas(
       codigoAnterior: f.codigoAnterior || undefined,
     });
   }
-  return { validas, errores };
+  return { validas, errores, duplicadas };
 }
 
-/** Revalida filas que vuelven del cliente (ya son datos de pieza, no texto crudo). True si todas siguen válidas. */
+/**
+ * Revalida filas que vuelven del cliente (ya son datos de pieza, no texto crudo). Devuelve null si alguna
+ * es inválida. Las que resultan duplicadas (por nombre, sin código anterior) no invalidan el envío: se omiten
+ * y se cuentan, porque pudieron registrarse después de la vista previa.
+ */
 export function filasConfirmadasSonValidas(
   filas: FilaImportacion[],
   categorias: Categoria[],
-  codigosAnterioresDelMuseo: Set<string>,
-): boolean {
-  if (filas.length === 0 || filas.length > MAXIMO_FILAS) return false;
+  delMuseo: PiezasDelMuseo,
+): FilasConfirmadas | null {
+  if (filas.length === 0 || filas.length > MAXIMO_FILAS) return null;
   const vistos = new Set<string>();
+  const indice = crearIndiceDuplicados(delMuseo.piezas);
+  const nuevas: FilaImportacion[] = [];
+  let omitidas = 0;
   for (const f of filas) {
     const nombre = typeof f.nombre === "string" ? f.nombre.trim() : "";
-    if (!nombre) return false;
-    if (!categorias.some((c) => c.id === f.categoriaId)) return false;
-    if (!(ESTADOS_CONSERVACION as readonly string[]).includes(f.estadoConservacion)) return false;
-    if (f.anio !== undefined && !anioEnRango(f.anio)) return false;
+    if (!nombre) return null;
+    if (!categorias.some((c) => c.id === f.categoriaId)) return null;
+    if (!(ESTADOS_CONSERVACION as readonly string[]).includes(f.estadoConservacion)) return null;
+    if (f.anio !== undefined && !anioEnRango(f.anio)) return null;
+    let codigoAnterior = "";
     if (f.codigoAnterior !== undefined) {
-      if (typeof f.codigoAnterior !== "string") return false;
-      const codigoAnterior = f.codigoAnterior.trim();
-      if (codigoAnterior.length > MAXIMO_CODIGO_ANTERIOR) return false;
+      if (typeof f.codigoAnterior !== "string") return null;
+      codigoAnterior = f.codigoAnterior.trim();
+      if (codigoAnterior.length > MAXIMO_CODIGO_ANTERIOR) return null;
       if (codigoAnterior) {
         const clave = claveCodigoAnterior(codigoAnterior);
-        if (codigosAnterioresDelMuseo.has(clave) || vistos.has(clave)) return false;
+        if (delMuseo.codigosAnteriores.has(clave) || vistos.has(clave)) return null;
         vistos.add(clave);
       }
     }
+    const material = typeof f.material === "string" ? f.material : undefined;
+    if (!codigoAnterior && indice.buscar({ nombre, categoriaId: f.categoriaId, anio: f.anio, material }) !== null) {
+      omitidas++;
+      continue;
+    }
+    indice.agregar({ referencia: referenciaFilaArchivo(f.fila), nombre, categoriaId: f.categoriaId, anio: f.anio, material });
+    nuevas.push(f);
   }
-  return true;
+  return { nuevas, omitidas };
 }

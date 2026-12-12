@@ -1,7 +1,7 @@
 // Búsqueda de texto de los buscadores: sin distinguir mayúsculas ni tildes.
 
 /** Minúsculas y sin tildes, para comparar textos sin distinguir mayúsculas ni acentos. */
-function paraComparar(texto: string): string {
+export function paraComparar(texto: string): string {
   return texto.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
 }
 

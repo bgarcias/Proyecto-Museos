@@ -12,8 +12,10 @@ import {
   leerArchivoPiezas,
   validarFilasPiezas,
   type FilaImportacion,
+  type PiezasDelMuseo,
   type VistaPreviaImportacion,
 } from "../importacion/importacion";
+import { referenciaPiezaExistente } from "../constantes";
 import { MAXIMO_MEGABYTES_ARCHIVO } from "../importacion/limitesImportacion";
 import type { Museo, Resultado, UsuarioPublico } from "../tipos";
 import type { Datos } from "../data/contratos";
@@ -46,13 +48,19 @@ async function museoDeDestino(datos: Datos, usuario: UsuarioPublico, museoId: st
   return museos.find((m) => m.id === museoId) ?? null;
 }
 
-async function codigosAnterioresDelMuseo(datos: Datos, organizacionId: string, museoId: string): Promise<Set<string>> {
-  const piezas = await datos.listarPiezas(organizacionId);
-  return new Set(
-    piezas
-      .filter((p) => p.museoId === museoId && p.codigoAnterior)
-      .map((p) => claveCodigoAnterior(p.codigoAnterior as string)),
-  );
+/** Lo ya registrado en el museo: códigos anteriores y los datos con que se reconoce una pieza repetida. */
+async function piezasDelMuseo(datos: Datos, organizacionId: string, museoId: string): Promise<PiezasDelMuseo> {
+  const delMuseo = (await datos.listarPiezas(organizacionId)).filter((p) => p.museoId === museoId);
+  return {
+    codigosAnteriores: new Set(delMuseo.filter((p) => p.codigoAnterior).map((p) => claveCodigoAnterior(p.codigoAnterior as string))),
+    piezas: delMuseo.map((p) => ({
+      referencia: referenciaPiezaExistente(p.codigo),
+      nombre: p.nombre,
+      categoriaId: p.categoriaId,
+      anio: p.anio,
+      material: p.material,
+    })),
+  };
 }
 
 /** Pasos 2 a 5: verifica el formato, valida cada fila y devuelve la vista previa. No registra nada. */
@@ -85,7 +93,7 @@ async function validarArchivoInterno(formulario: FormData): Promise<Resultado<Vi
 
   // Paso 4: validación fila por fila
   const categorias = await datos.listarCategorias(usuario.organizacionId);
-  const vista = validarFilasPiezas(lectura.filas, categorias, await codigosAnterioresDelMuseo(datos, usuario.organizacionId, museo.id));
+  const vista = validarFilasPiezas(lectura.filas, categorias, await piezasDelMuseo(datos, usuario.organizacionId, museo.id));
   return { ok: true, datos: vista };
 }
 
@@ -93,11 +101,11 @@ async function validarArchivoInterno(formulario: FormData): Promise<Resultado<Vi
  * Pasos 7 a 9. El cliente devuelve las filas válidas, pero el servidor vuelve a validar todo
  * antes de insertar: nunca se confía en lo que envía el cliente.
  */
-export async function importarPiezas(museoId: string, filas: FilaImportacion[]): Promise<Resultado<{ total: number }>> {
+export async function importarPiezas(museoId: string, filas: FilaImportacion[]): Promise<Resultado<{ total: number; omitidas: number }>> {
   return protegida("importarPiezas", () => importarPiezasInterno(museoId, filas));
 }
 
-async function importarPiezasInterno(museoId: string, filas: FilaImportacion[]): Promise<Resultado<{ total: number }>> {
+async function importarPiezasInterno(museoId: string, filas: FilaImportacion[]): Promise<Resultado<{ total: number; omitidas: number }>> {
   const usuario = await exigirSesion();
   const datos = await obtenerDatos();
 
@@ -105,12 +113,13 @@ async function importarPiezasInterno(museoId: string, filas: FilaImportacion[]):
   if (!museo) return { ok: false, error: "Selecciona el museo de destino" };
 
   const categorias = await datos.listarCategorias(usuario.organizacionId);
-  if (!filasConfirmadasSonValidas(filas, categorias, await codigosAnterioresDelMuseo(datos, usuario.organizacionId, museo.id))) {
-    return { ok: false, error: "No hay piezas válidas para importar" };
-  }
+  const confirmadas = filasConfirmadasSonValidas(filas, categorias, await piezasDelMuseo(datos, usuario.organizacionId, museo.id));
+  if (!confirmadas) return { ok: false, error: "No hay piezas válidas para importar" };
+  // Todas resultaron duplicadas: no se registra nada y se avisa, sin mensaje de éxito
+  if (confirmadas.nuevas.length === 0) return { ok: true, datos: { total: 0, omitidas: confirmadas.omitidas } };
 
-  const creadas = await datos.crearPiezas(usuario.organizacionId, 
-    filas.map((f) => ({
+  const creadas = await datos.crearPiezas(usuario.organizacionId,
+    confirmadas.nuevas.map((f) => ({
       museoId: museo.id,
       categoriaId: f.categoriaId,
       codigoAnterior: f.codigoAnterior?.trim() || undefined,
@@ -133,5 +142,5 @@ async function importarPiezasInterno(museoId: string, filas: FilaImportacion[]):
     });
   }
   revalidatePath("/piezas");
-  return { ok: true, mensaje: "Importación finalizada correctamente", datos: { total: creadas.length } };
+  return { ok: true, mensaje: "Importación finalizada correctamente", datos: { total: creadas.length, omitidas: confirmadas.omitidas } };
 }

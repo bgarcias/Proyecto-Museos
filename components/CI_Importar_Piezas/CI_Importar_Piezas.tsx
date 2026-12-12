@@ -1,8 +1,8 @@
 "use client";
 
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { importarPiezas, validarArchivo } from "@/lib/controllers/CC_Importacion";
-import { ETIQUETAS_ESTADO_CONSERVACION } from "@/lib/constantes";
+import { ETIQUETAS_ESTADO_CONSERVACION, ETIQUETA_FILAS_OMITIDAS, MENSAJE_IMPORTACION_SIN_NUEVAS, resumenImportacion } from "@/lib/constantes";
 import type { VistaPreviaImportacion } from "@/lib/importacion/importacion";
 import { MAXIMO_BYTES_ARCHIVO, MAXIMO_FILAS, MAXIMO_MEGABYTES_ARCHIVO } from "@/lib/importacion/limitesImportacion";
 import type { Museo } from "@/lib/tipos";
@@ -25,7 +25,9 @@ export default function CI_Importar_Piezas({ museos }: { museos: Museo[] }) {
   const [claveArchivo, setClaveArchivo] = useState(0);
   const [vista, setVista] = useState<VistaPreviaImportacion | null>(null);
   const [totalRegistradas, setTotalRegistradas] = useState<number | null>(null);
+  const [omitidas, setOmitidas] = useState(0);
   const [procesando, setProcesando] = useState(false);
+  const envioEnCurso = useRef(false);
 
   function elegirArchivo(e: React.ChangeEvent<HTMLInputElement>) {
     const elegido = e.target.files?.[0] ?? null;
@@ -63,17 +65,30 @@ export default function CI_Importar_Piezas({ museos }: { museos: Museo[] }) {
 
   /** Paso 6: importar las piezas válidas. */
   async function importar() {
-    if (!vista) return;
+    // El candado se cierra al instante: el estado de React no se actualiza hasta el siguiente render
+    if (!vista || envioEnCurso.current) return;
+    envioEnCurso.current = true;
     setProcesando(true);
-    const resultado = await importarPiezas(museoId, vista.validas);
-    setProcesando(false);
-    if (!resultado.ok) {
-      alertaError(resultado.error);
-      return;
+    try {
+      const resultado = await importarPiezas(museoId, vista.validas);
+      if (!resultado.ok) {
+        alertaError(resultado.error);
+        return;
+      }
+      const total = resultado.datos?.total ?? 0;
+      if (total === 0) {
+        alertaError(MENSAJE_IMPORTACION_SIN_NUEVAS);
+        cancelar();
+        return;
+      }
+      alertaExito(resultado.mensaje ?? "");
+      setTotalRegistradas(total);
+      setOmitidas(vista.errores.length + (resultado.datos?.omitidas ?? 0));
+      setVista(null);
+    } finally {
+      envioEnCurso.current = false;
+      setProcesando(false);
     }
-    alertaExito(resultado.mensaje ?? "");
-    setTotalRegistradas(resultado.datos?.total ?? 0);
-    setVista(null);
   }
 
   /** Cancelar la importación: no se registra ninguna pieza. */
@@ -97,6 +112,11 @@ export default function CI_Importar_Piezas({ museos }: { museos: Museo[] }) {
           <Mensaje tipo="exito">
             <span>Importación finalizada correctamente</span>
             <span>Total de piezas registradas: {totalRegistradas}</span>
+            {omitidas > 0 && (
+              <span>
+                {ETIQUETA_FILAS_OMITIDAS}: {omitidas}
+              </span>
+            )}
           </Mensaje>
           <Acciones>
             <BotonEnlace href="/piezas" variante="principal">
@@ -128,6 +148,7 @@ export default function CI_Importar_Piezas({ museos }: { museos: Museo[] }) {
               <dd>{vista.errores.length}</dd>
             </div>
           </dl>
+          <p>{resumenImportacion(vista.validas.length, vista.duplicadas)}</p>
           {sinValidas && <Mensaje tipo="error">No hay piezas válidas para importar</Mensaje>}
 
           {vista.errores.length > 0 && (

@@ -169,6 +169,14 @@ export const ETIQUETA_UBICACION_FISICA = "Ubicación física";
 export const ETIQUETA_CODIGO_ANTERIOR = "Código anterior";
 export const MENSAJE_PIEZA_NO_ENCONTRADA = "No se encontró la pieza";
 
+/* Importación de piezas: detección de duplicados */
+export const MENSAJE_IMPORTACION_SIN_NUEVAS = "No se importó ninguna pieza, ya existen en el sistema";
+export const motivoPiezaDuplicada = (referencia: string) => `Posible pieza duplicada, coincide con ${referencia}`;
+export const referenciaPiezaExistente = (codigo: string) => `la pieza ${codigo}`;
+export const referenciaFilaArchivo = (fila: number) => `la fila ${fila} del archivo`;
+export const resumenImportacion = (nuevas: number, duplicadas: number) => `${nuevas} nuevas, ${duplicadas} duplicadas`;
+export const ETIQUETA_FILAS_OMITIDAS = "Filas omitidas";
+
 export const TITULO_RESULTADOS_REPORTE_PIEZAS = "Listado de piezas por museo";
 export const TITULO_RESULTADOS_REPORTE_EXPOSICIONES = "Listado de exposiciones con sus piezas";
 export const TITULO_RESULTADOS_REPORTE_PRESTAMOS = "Listado de préstamos y devoluciones";
